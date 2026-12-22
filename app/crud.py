@@ -152,4 +152,5 @@ def get_visits(db: Session, client_id: int) -> list[Visit]:
             select(Visit)
             .where(Visit.client_id == client_id)
             .order_by(Visit.visited_at.desc(), Visit.id.desc())
-        ).alloJ
+        ).all()
+    )

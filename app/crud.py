@@ -1,7 +1,7 @@
 from datetime import datetime, time, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,7 @@ def membership_expires_at(purchased_at: datetime, days: int) -> datetime:
 
 
 def begin_write_transaction(db: Session) -> None:
+    # BEGIN IMMEDIATE сразу берёт блокировку на запись, не позволяя параллельным запросам одновременно пройти проверку абонемента в SQLite.
     db.execute(text("BEGIN IMMEDIATE"))
 
 
@@ -94,84 +95,54 @@ def get_client_detail(db: Session, client_id: int) -> tuple[Client, Membership |
 
 def buy_membership(db: Session, client_id: int, plan_id: int) -> Membership:
     begin_write_transaction(db)
-    try:
-        client = get_client(db, client_id)
-        if plan_id < 1 or plan_id > MAX_SQLITE_INTEGER:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тариф не найден")
+    client = get_client(db, client_id)
+    if plan_id < 1 or plan_id > MAX_SQLITE_INTEGER:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тариф не найден")
 
-        plan = db.get(Plan, plan_id)
-        if plan is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тариф не найден")
+    plan = db.get(Plan, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тариф не найден")
 
-        purchased_at = now_utc()
-        if get_active_membership(db, client.id, purchased_at) is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="У клиента уже есть активный абонемент",
-            )
-
-        membership = Membership(
-            client_id=client.id,
-            plan_id=plan.id,
-            purchased_at=purchased_at,
-            expires_at=membership_expires_at(purchased_at, plan.days),
-            remaining_visits=plan.visits,
+    purchased_at = now_utc()
+    if get_active_membership(db, client.id, purchased_at) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="У клиента уже есть активный абонемент",
         )
-        db.add(membership)
-        db.commit()
-        db.refresh(membership)
-        return membership
-    except HTTPException:
-        db.rollback()
-        raise
-    except Exception:
-        db.rollback()
-        raise
+
+    membership = Membership(
+        client_id=client.id,
+        plan_id=plan.id,
+        purchased_at=purchased_at,
+        expires_at=membership_expires_at(purchased_at, plan.days),
+        remaining_visits=plan.visits,
+    )
+    db.add(membership)
+    db.commit()
+    return membership
 
 
 def create_visit(db: Session, client_id: int) -> tuple[Visit, int | None]:
     begin_write_transaction(db)
-    try:
-        client = get_client(db, client_id)
-        visited_at = now_utc()
-        membership = get_active_membership(db, client.id, visited_at)
-        if membership is None:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=NO_ACTIVE_MEMBERSHIP)
+    client = get_client(db, client_id)
+    visited_at = now_utc()
+    membership = get_active_membership(db, client.id, visited_at)
+    if membership is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=NO_ACTIVE_MEMBERSHIP)
 
-        remaining_visits = None
-        if membership.remaining_visits is not None:
-            result = db.execute(
-                update(Membership)
-                .where(
-                    Membership.id == membership.id,
-                    Membership.expires_at > visited_at,
-                    Membership.remaining_visits > 0,
-                )
-                .values(remaining_visits=Membership.remaining_visits - 1)
-                .execution_options(synchronize_session=False)
-            )
-            if result.rowcount != 1:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=NO_ACTIVE_MEMBERSHIP)
+    remaining_visits = membership.remaining_visits
+    if remaining_visits is not None:
+        membership.remaining_visits -= 1
+        remaining_visits = membership.remaining_visits
 
-            remaining_visits = db.scalar(
-                select(Membership.remaining_visits).where(Membership.id == membership.id)
-            )
-
-        visit = Visit(
-            client_id=client.id,
-            membership_id=membership.id,
-            visited_at=visited_at,
-        )
-        db.add(visit)
-        db.commit()
-        db.refresh(visit)
-        return visit, remaining_visits
-    except HTTPException:
-        db.rollback()
-        raise
-    except Exception:
-        db.rollback()
-        raise
+    visit = Visit(
+        client_id=client.id,
+        membership_id=membership.id,
+        visited_at=visited_at,
+    )
+    db.add(visit)
+    db.commit()
+    return visit, remaining_visits
 
 
 def get_visits(db: Session, client_id: int) -> list[Visit]:
@@ -181,5 +152,4 @@ def get_visits(db: Session, client_id: int) -> list[Visit]:
             select(Visit)
             .where(Visit.client_id == client_id)
             .order_by(Visit.visited_at.desc(), Visit.id.desc())
-        ).all()
-    )
+        ).alloJ

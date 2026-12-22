@@ -1,5 +1,10 @@
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -187,6 +192,62 @@ def test_large_client_and_plan_ids_return_404(client):
     assert buy(api, client_data["id"], too_large_id).status_code == 404
 
 
+def test_unicode_digits_are_rejected_and_invalid_search_returns_404(client):
+    api, _ = client
+
+    unicode_phone = api.post(
+        "/clients",
+        json={"name": "Тест", "phone": "+٧٩٩٩٠٠٠١١٢٢"},
+    )
+    invalid_search = api.get("/clients", params={"phone": "abc"})
+
+    assert unicode_phone.status_code == 422
+    assert invalid_search.status_code == 404
+
+
+def test_zoneinfo_uses_tzdata_without_system_timezone_database():
+    project_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONTZPATH"] = ""
+
+    result = subprocess.run(
+        [sys.executable, "-c", "from app.config import CLUB_TIMEZONE; print(CLUB_TIMEZONE.key)"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "Europe/Moscow"
+
+
+def test_membership_expiration_respects_dst_changes(monkeypatch):
+    monkeypatch.setattr(crud, "CLUB_TIMEZONE", ZoneInfo("Europe/London"))
+
+    spring_purchase = datetime(2026, 3, 28, 12, 0, 0)
+    autumn_purchase = datetime(2026, 10, 24, 12, 0, 0)
+
+    spring_expiration = crud.membership_expires_at(spring_purchase, days=1)
+    autumn_expiration = crud.membership_expires_at(autumn_purchase, days=1)
+
+    assert spring_expiration == datetime(2026, 3, 29, 23, 0, 0)
+    assert autumn_expiration == datetime(2026, 10, 26, 0, 0, 0)
+
+
+def test_membership_expiration_handles_midnight_dst_gap_and_fold(monkeypatch):
+    monkeypatch.setattr(crud, "CLUB_TIMEZONE", ZoneInfo("America/Sao_Paulo"))
+    spring_purchase = datetime(2018, 11, 3, 12, 0, 0)
+    spring_expiration = crud.membership_expires_at(spring_purchase, days=0)
+    assert spring_expiration == datetime(2018, 11, 4, 3, 0, 0)
+
+    monkeypatch.setattr(crud, "CLUB_TIMEZONE", ZoneInfo("America/Havana"))
+    fold_purchase = datetime(2018, 11, 3, 12, 0, 0)
+    fold_expiration = crud.membership_expires_at(fold_purchase, days=0)
+    assert fold_expiration == datetime(2018, 11, 4, 4, 0, 0)
+
+
 def test_phone_formats_are_normalized_for_registration_and_search(client):
     api, _ = client
     client_data = register(api, phone="+7 (999) 123-45-67")
@@ -224,7 +285,7 @@ def test_phone_search_and_visits_are_sorted_newest_first(client):
     assert search.status_code == 200
     assert search.json()["id"] == client_id
     assert history.status_code == 200
-    assert [visit["visited_at"] for visit in history.json()] == [
+    assert [visit['visited_at'] for visit in history.json()] == [
         "2026-01-02T10:00:00",
         "2026-01-01T10:00:00",
     ]

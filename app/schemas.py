@@ -4,7 +4,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-PHONE_PATTERN = re.compile(r"\+?\d[\d\s().-]*")
+PHONE_PATTERN = re.compile(r"\+?[0-9][0-9\s().-]*")
 PHONE_SEPARATORS = re.compile(r"[\s().-]")
 
 

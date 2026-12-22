@@ -4,6 +4,28 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+PHONE_PATTERN = re.compile(r"\+?\d[\d\s().-]*")
+PHONE_SEPARATORS = re.compile(r"[\s().-]")
+
+
+def normalize_phone(value: str) -> str:
+    value = value.strip()
+    if not PHONE_PATTERN.fullmatch(value):
+        raise ValueError("Некорректный номер телефона")
+
+    phone = PHONE_SEPARATORS.sub("", value)
+    digits = re.sub(r"\D", "", phone)
+    if not 7 <= len(digits) <= 15:
+        raise ValueError("Некорректный номер телефона")
+
+    if len(digits) == 11 and digits.startswith("8") and not phone.startswith("+"):
+        return "+7" + digits[1:]
+    if len(digits) == 11 and digits.startswith("7"):
+        return "+" + digits
+
+    return phone
+
+
 class ClientCreate(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     phone: str = Field(min_length=7, max_length=30)
@@ -18,12 +40,8 @@ class ClientCreate(BaseModel):
 
     @field_validator("phone")
     @classmethod
-    def validate_phone(cls, value: str) -> str:
-        value = value.strip()
-        digits = re.sub(r"\D", "", value)
-        if not re.fullmatch(r"\+?[0-9][0-9\s().-]*", value) or not 7 <= len(digits) <= 15:
-            raise ValueError("Некорректный номер телефона")
-        return value
+    def clean_phone(cls, value: str) -> str:
+        return normalize_phone(value)
 
 
 class ClientOut(BaseModel):

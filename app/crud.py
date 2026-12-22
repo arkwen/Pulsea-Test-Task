@@ -1,16 +1,36 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import CLUB_TIMEZONE
 from app.models import Client, Membership, Plan, Visit
-from app.schemas import ClientCreate
+from app.schemas import ClientCreate, normalize_phone
+
+
+MAX_SQLITE_INTEGER = 2**63 - 1
+NO_ACTIVE_MEMBERSHIP = "Нет активного абонемента"
 
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def membership_expires_at(purchased_at: datetime, days: int) -> datetime:
+    purchased_date = purchased_at.replace(tzinfo=timezone.utc).astimezone(CLUB_TIMEZONE).date()
+    last_valid_day = purchased_date + timedelta(days=days)
+    local_expiration = datetime.combine(
+        last_valid_day + timedelta(days=1),
+        time.min,
+        tzinfo=CLUB_TIMEZONE,
+    )
+    return local_expiration.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def begin_write_transaction(db: Session) -> None:
+    db.execute(text("BEGIN IMMEDIATE"))
 
 
 def get_plans(db: Session) -> list[Plan]:
@@ -33,6 +53,9 @@ def create_client(db: Session, data: ClientCreate) -> Client:
 
 
 def get_client(db: Session, client_id: int) -> Client:
+    if client_id < 1 or client_id > MAX_SQLITE_INTEGER:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Клиент не найден")
+
     client = db.get(Client, client_id)
     if client is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Клиент не найден")
@@ -40,7 +63,12 @@ def get_client(db: Session, client_id: int) -> Client:
 
 
 def get_client_by_phone(db: Session, phone: str) -> Client:
-    client = db.scalar(select(Client).where(Client.phone == phone.strip()))
+    try:
+        normalized_phone = normalize_phone(phone)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Некорректный номер телефона")
+
+    client = db.scalar(select(Client).where(Client.phone == normalized_phone))
     if client is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Клиент не найден")
     return client
@@ -65,47 +93,85 @@ def get_client_detail(db: Session, client_id: int) -> tuple[Client, Membership |
 
 
 def buy_membership(db: Session, client_id: int, plan_id: int) -> Membership:
-    client = get_client(db, client_id)
-    plan = db.get(Plan, plan_id)
-    if plan is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тариф не найден")
+    begin_write_transaction(db)
+    try:
+        client = get_client(db, client_id)
+        if plan_id < 1 or plan_id > MAX_SQLITE_INTEGER:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тариф не найден")
 
-    purchased_at = now_utc()
-    if get_active_membership(db, client.id, purchased_at) is not None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="У клиента уже есть активный абонемент")
+        plan = db.get(Plan, plan_id)
+        if plan is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тариф не найден")
 
-    membership = Membership(
-        client_id=client.id,
-        plan_id=plan.id,
-        purchased_at=purchased_at,
-        expires_at=purchased_at + timedelta(days=plan.days),
-        remaining_visits=plan.visits,
-    )
-    db.add(membership)
-    db.commit()
-    db.refresh(membership)
-    return membership
+        purchased_at = now_utc()
+        if get_active_membership(db, client.id, purchased_at) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="У клиента уже есть активный абонемент",
+            )
+
+        membership = Membership(
+            client_id=client.id,
+            plan_id=plan.id,
+            purchased_at=purchased_at,
+            expires_at=membership_expires_at(purchased_at, plan.days),
+            remaining_visits=plan.visits,
+        )
+        db.add(membership)
+        db.commit()
+        db.refresh(membership)
+        return membership
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 
 def create_visit(db: Session, client_id: int) -> tuple[Visit, int | None]:
-    client = get_client(db, client_id)
-    membership = get_active_membership(db, client.id)
-    if membership is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нет активного абонемента")
+    begin_write_transaction(db)
+    try:
+        client = get_client(db, client_id)
+        visited_at = now_utc()
+        membership = get_active_membership(db, client.id, visited_at)
+        if membership is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=NO_ACTIVE_MEMBERSHIP)
 
-    visited_at = now_utc()
-    if membership.remaining_visits is not None:
-        membership.remaining_visits -= 1
+        remaining_visits = None
+        if membership.remaining_visits is not None:
+            result = db.execute(
+                update(Membership)
+                .where(
+                    Membership.id == membership.id,
+                    Membership.expires_at > visited_at,
+                    Membership.remaining_visits > 0,
+                )
+                .values(remaining_visits=Membership.remaining_visits - 1)
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount != 1:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=NO_ACTIVE_MEMBERSHIP)
 
-    visit = Visit(
-        client_id=client.id,
-        membership_id=membership.id,
-        visited_at=visited_at,
-    )
-    db.add(visit)
-    db.commit()
-    db.refresh(visit)
-    return visit, membership.remaining_visits
+            remaining_visits = db.scalar(
+                select(Membership.remaining_visits).where(Membership.id == membership.id)
+            )
+
+        visit = Visit(
+            client_id=client.id,
+            membership_id=membership.id,
+            visited_at=visited_at,
+        )
+        db.add(visit)
+        db.commit()
+        db.refresh(visit)
+        return visit, remaining_visits
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 
 def get_visits(db: Session, client_id: int) -> list[Visit]:

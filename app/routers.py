@@ -35,9 +35,12 @@ def find_client(phone: str = Query(min_length=1), db: Session = Depends(get_db))
 @router.get("/clients/{client_id}", response_model=ClientDetail)
 def read_client(client_id: int, db: Session = Depends(get_db)):
     client, membership = crud.get_client_detail(db, client_id)
-    result = ClientDetail.model_validate(client)
-    result.active_membership = MembershipOut.model_validate(membership) if membership else None
-    return result
+    return ClientDetail(
+        id=client.id,
+        name=client.name,
+        phone=client.phone,
+        active_membership=MembershipOut.model_validate(membership) if membership else None,
+    )
 
 
 @router.post(

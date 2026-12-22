@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -6,21 +7,15 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import main
-from app.database import Base, get_db
+from app import crud, main
+from app.database import get_db
 from app.models import Membership, Visit
 
 
-@pytest.fixture
-def client(monkeypatch):
-    test_engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    TestSessionLocal = sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
+def make_test_client(engine, monkeypatch):
+    TestSessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
-    monkeypatch.setattr(main, "engine", test_engine)
+    monkeypatch.setattr(main, "engine", engine)
     monkeypatch.setattr(main, "SessionLocal", TestSessionLocal)
 
     def override_get_db():
@@ -31,8 +26,37 @@ def client(monkeypatch):
             db.close()
 
     main.app.dependency_overrides[get_db] = override_get_db
+    return TestSessionLocal
+
+
+@pytest.fixture
+def client(monkeypatch):
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        poolclass=StaticPool,
+    )
+    TestSessionLocal = make_test_client(test_engine, monkeypatch)
+
     with TestClient(main.app) as test_client:
         yield test_client, TestSessionLocal
+
+    main.app.dependency_overrides.clear()
+    test_engine.dispose()
+
+
+@pytest.fixture
+def file_client(tmp_path, monkeypatch):
+    db_path = tmp_path / "pulsea-concurrent-test.db"
+    test_engine = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    TestSessionLocal = make_test_client(test_engine, monkeypatch)
+
+    with TestClient(main.app) as test_client:
+        yield test_client, TestSessionLocal
+
     main.app.dependency_overrides.clear()
     test_engine.dispose()
 
@@ -110,6 +134,76 @@ def test_membership_can_be_replaced_after_expiration(client):
     assert response.status_code == 201
 
 
+def test_client_detail_returns_active_membership_or_null(client):
+    api, _ = client
+    client_data = register(api)
+    client_id = client_data["id"]
+
+    empty_detail = api.get(f"/clients/{client_id}")
+    missing_detail = api.get("/clients/999999")
+
+    assert empty_detail.status_code == 200
+    assert empty_detail.json()["active_membership"] is None
+    assert missing_detail.status_code == 404
+
+    assert buy(api, client_id, 2).status_code == 201
+    active_detail = api.get(f"/clients/{client_id}")
+
+    assert active_detail.status_code == 200
+    assert active_detail.json()["active_membership"]["plan_id"] == 2
+
+
+def test_membership_is_active_until_end_of_last_day(client, monkeypatch):
+    api, _ = client
+    client_data = register(api)
+    client_id = client_data["id"]
+    clock = [datetime(2026, 1, 1, 20, 30, 0)]
+    monkeypatch.setattr(crud, "now_utc", lambda: clock[0])
+
+    response = buy(api, client_id, 2)
+    assert response.status_code == 201
+
+    expires_at = datetime.fromisoformat(response.json()["expires_at"])
+    assert expires_at == datetime(2026, 1, 31, 21, 0, 0)
+
+    clock[0] = expires_at - timedelta(seconds=1)
+    last_day_visit = api.post(f"/clients/{client_id}/visits")
+    clock[0] = expires_at
+    next_day_visit = api.post(f"/clients/{client_id}/visits")
+
+    assert last_day_visit.status_code == 201
+    assert next_day_visit.status_code == 400
+    assert next_day_visit.json() == {"detail": "Нет активного абонемента"}
+
+
+def test_large_client_and_plan_ids_return_404(client):
+    api, _ = client
+    client_data = register(api)
+    too_large_id = 2**100
+
+    assert api.get(f"/clients/{too_large_id}").status_code == 404
+    assert api.get(f"/clients/{too_large_id}/visits").status_code == 404
+    assert api.post(f"/clients/{too_large_id}/visits").status_code == 404
+    assert buy(api, client_data["id"], too_large_id).status_code == 404
+
+
+def test_phone_formats_are_normalized_for_registration_and_search(client):
+    api, _ = client
+    client_data = register(api, phone="+7 (999) 123-45-67")
+
+    assert client_data["phone"] == "+79991234567"
+
+    duplicate = api.post(
+        "/clients",
+        json={"name": "Другой клиент", "phone": "8 999 123 45 67"},
+    )
+    search = api.get("/clients", params={"phone": "7-999-123-45-67"})
+
+    assert duplicate.status_code == 409
+    assert search.status_code == 200
+    assert search.json()["id"] == client_data["id"]
+
+
 def test_phone_search_and_visits_are_sorted_newest_first(client):
     api, sessions = client
     client_data = register(api, phone="+79990000002")
@@ -134,6 +228,51 @@ def test_phone_search_and_visits_are_sorted_newest_first(client):
         "2026-01-02T10:00:00",
         "2026-01-01T10:00:00",
     ]
+
+
+def test_parallel_visits_do_not_overdraw_membership(file_client):
+    api, sessions = file_client
+    client_data = register(api)
+    client_id = client_data["id"]
+    assert buy(api, client_id, 1).status_code == 201
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        statuses = list(
+            executor.map(
+                lambda _: api.post(f"/clients/{client_id}/visits").status_code,
+                range(8),
+            )
+        )
+
+    assert statuses.count(201) == 1
+    assert statuses.count(400) == 7
+
+    with sessions() as db:
+        membership = db.scalar(select(Membership).where(Membership.client_id == client_id))
+        visits = list(db.scalars(select(Visit).where(Visit.client_id == client_id)).all())
+        assert membership.remaining_visits == 0
+        assert len(visits) == 1
+
+
+def test_parallel_membership_sales_create_only_one_active_membership(file_client):
+    api, sessions = file_client
+    client_data = register(api)
+    client_id = client_data["id"]
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        statuses = list(
+            executor.map(
+                lambda _: buy(api, client_id, 2).status_code,
+                range(6),
+            )
+        )
+
+    assert statuses.count(201) == 1
+    assert statuses.count(409) == 5
+
+    with sessions() as db:
+        memberships = list(db.scalars(select(Membership).where(Membership.client_id == client_id)).all())
+        assert len(memberships) == 1
 
 
 def test_validation_strips_name_and_rejects_invalid_data(client):

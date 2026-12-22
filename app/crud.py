@@ -1,43 +1,32 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import CLUB_TIMEZONE
 from app.models import Client, Membership, Plan, Visit
 from app.schemas import ClientCreate, normalize_phone
 
 
 MAX_SQLITE_INTEGER = 2**63 - 1
 NO_ACTIVE_MEMBERSHIP = "Нет активного абонемента"
+MOSCOW_TIMEZONE = timezone(timedelta(hours=3), name="MSK")
 
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def local_day_start_utc(day: date) -> datetime:
-    midnight = datetime.combine(day, time.min)
-    candidates = []
-
-    # Проверяем оба fold: в некоторых зонах переход часов происходит в полночь.
-    for fold in (0, 1):
-        candidate = midnight.replace(tzinfo=CLUB_TIMEZONE, fold=fold).astimezone(timezone.utc)
-        if candidate.astimezone(CLUB_TIMEZONE).date() >= day:
-            candidates.append(candidate)
-
-    if not candidates:
-        raise ValueError(f"Не удалось определить начало дня {day} в {CLUB_TIMEZONE.key}")
-
-    return min(candidates).replace(tzinfo=None)
-
-
 def membership_expires_at(purchased_at: datetime, days: int) -> datetime:
-    purchased_date = purchased_at.replace(tzinfo=timezone.utc).astimezone(CLUB_TIMEZONE).date()
+    purchased_date = purchased_at.replace(tzinfo=timezone.utc).astimezone(MOSCOW_TIMEZONE).date()
     last_valid_day = purchased_date + timedelta(days=days)
-    return local_day_start_utc(last_valid_day + timedelta(days=1))
+    local_expiration = datetime.combine(
+        last_valid_day + timedelta(days=1),
+        time.min,
+        tzinfo=MOSCOW_TIMEZONE,
+    )
+    return local_expiration.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def begin_write_transaction(db: Session) -> None:

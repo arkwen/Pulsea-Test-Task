@@ -14,7 +14,7 @@ def normalize_phone(value: str) -> str:
         raise ValueError("Некорректный номер телефона")
 
     phone = PHONE_SEPARATORS.sub("", value)
-    digits = re.sub(r"\D", "", phone)
+    digits = re.sub(r"[^0-9]", "", phone)
     if not 7 <= len(digits) <= 15:
         raise ValueError("Некорректный номер телефона")
 

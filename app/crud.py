@@ -30,7 +30,7 @@ def membership_expires_at(purchased_at: datetime, days: int) -> datetime:
 
 
 def begin_write_transaction(db: Session) -> None:
-    # BEGIN IMMEDIATE сразу берёт блокировку на запись, не позволяя параллельным запросам одновременно пройти проверку абонемента в SQLite.
+    # SQLite блокирует запись до чтения, поэтому проверка абонемента идёт по очереди.
     db.execute(text("BEGIN IMMEDIATE"))
 
 
